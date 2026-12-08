@@ -54,6 +54,12 @@ from .const import (
 )
 from .helpers import merged_channel_is_bidirectional
 from .resilience import TolerantUpdateMethod, is_newer_sample
+from .rollover import (
+    PendingRollover,
+    RolloverOutcome,
+    resolve_api_usage,
+    start_rollover,
+)
 
 apply_cognito_compat()
 
@@ -82,6 +88,7 @@ LAST_DAY_INTEGRATED_MINUTE: dict[str, datetime] = {}
 LAST_MONTH_DATA: dict[str, Any] = {}
 LAST_MONTH_UPDATE: datetime | None = None
 LAST_MONTH_INTEGRATED_MINUTE: dict[str, datetime] = {}
+PENDING_ROLLOVERS: dict[str, PendingRollover] = {}
 INVERT_SOLAR: bool = True
 
 TOLERATED_UPDATE_FAILURES = 2
@@ -158,6 +165,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     DEVICE_INFORMATION = {}
     LAST_DAY_INTEGRATED_MINUTE.clear()
     LAST_MONTH_INTEGRATED_MINUTE.clear()
+    PENDING_ROLLOVERS.clear()
 
     entry_data = entry.data
     _LOGGER.debug(
@@ -251,7 +259,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 apply_api_update_debounce(updated_day_data, LAST_DAY_DATA, "day")
                 LAST_DAY_DATA = updated_day_data
             else:
-                # integrate minute data on top of the last API-provided daily total
+                # integrate the minute data
                 _LOGGER.info("Integrating minute data into day sensors")
                 if LAST_MINUTE_DATA:
                     for identifier, data in LAST_MINUTE_DATA.items():
@@ -265,11 +273,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             and "usage" in LAST_DAY_DATA[day_id]
                             and LAST_DAY_DATA[day_id]["usage"] is not None
                         ):
+                            # if we just passed midnight, then reset back to zero
                             timestamp: datetime = data["timestamp"]
                             if not is_newer_sample(
                                 LAST_DAY_INTEGRATED_MINUTE, day_id, timestamp
                             ):
                                 continue
+                            await check_for_midnight(timestamp, int(device_gid), day_id)
+
                             LAST_DAY_DATA[day_id]["usage"] += data[
                                 "usage"
                             ]  # already in kwh
@@ -291,7 +302,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
                 LAST_MONTH_DATA = updated_month_data
             else:
-                # integrate minute data on top of the last API-provided monthly total
+                # integrate the minute data
                 _LOGGER.info("Integrating minute data into month sensors")
                 if LAST_MINUTE_DATA:
                     for identifier, data in LAST_MINUTE_DATA.items():
@@ -305,11 +316,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             and "usage" in LAST_MONTH_DATA[month_id]
                             and LAST_MONTH_DATA[month_id]["usage"] is not None
                         ):
+                            # if we just passed the billing cycle start, reset back to zero
                             timestamp: datetime = data["timestamp"]
                             if not is_newer_sample(
                                 LAST_MONTH_INTEGRATED_MINUTE, month_id, timestamp
                             ):
                                 continue
+                            await check_for_new_month(timestamp, int(device_gid), month_id)
+
                             LAST_MONTH_DATA[month_id]["usage"] += data[
                                 "usage"
                             ]  # already in kwh
@@ -808,6 +822,70 @@ async def change_time_to_local(time: datetime, tz_string: str) -> datetime:
     return time.astimezone(tz_info)
 
 
+async def check_for_midnight(timestamp: datetime, device_gid: int, day_id: str):
+    """If midnight has recently passed, reset the LAST_DAY_DATA for Day sensors to zero."""
+    if device_gid in DEVICE_INFORMATION:
+        device_info: VueDevice = DEVICE_INFORMATION[device_gid]
+        local_time: datetime = await change_time_to_local(
+            timestamp, device_info.time_zone
+        )
+        local_midnight: datetime = local_time.replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        last_reset = LAST_DAY_DATA[day_id]["reset"]
+        if local_midnight > last_reset:
+            # New reset time found
+            _LOGGER.info(
+                "Midnight happened recently for id %s! Timestamp is %s, midnight is %s, "
+                "previous reset was %s",
+                day_id,
+                local_time,
+                local_midnight,
+                last_reset,
+            )
+            start_rollover(
+                PENDING_ROLLOVERS,
+                day_id,
+                local_midnight,
+                LAST_DAY_DATA[day_id]["usage"],
+            )
+            LAST_DAY_DATA[day_id]["usage"] = 0
+            LAST_DAY_DATA[day_id]["reset"] = local_midnight
+
+
+async def check_for_new_month(timestamp: datetime, device_gid: int, month_id: str):
+    """If a new billing cycle has started, reset the LAST_MONTH_DATA for Month sensors to zero."""
+    if device_gid in DEVICE_INFORMATION:
+        device_info: VueDevice = DEVICE_INFORMATION[device_gid]
+        local_time: datetime = await change_time_to_local(
+            timestamp, device_info.time_zone
+        )
+        current_reset: datetime = determine_reset_datetime(
+            local_time,
+            device_info.billing_cycle_start_day,
+            True,
+        )
+        last_reset = LAST_MONTH_DATA[month_id]["reset"]
+        if current_reset > last_reset:
+            # New billing cycle started
+            _LOGGER.info(
+                "New billing cycle started for id %s! Timestamp is %s, "
+                "current reset is %s, previous reset was %s",
+                month_id,
+                local_time,
+                current_reset,
+                last_reset,
+            )
+            start_rollover(
+                PENDING_ROLLOVERS,
+                month_id,
+                current_reset,
+                LAST_MONTH_DATA[month_id]["usage"],
+            )
+            LAST_MONTH_DATA[month_id]["usage"] = 0
+            LAST_MONTH_DATA[month_id]["reset"] = current_reset
+
+
 def determine_reset_datetime(
     local_time: datetime, monthly_cycle_start: int, is_month: bool
 ) -> datetime:
@@ -862,11 +940,13 @@ def apply_api_update_debounce(
     existing_data: dict[str, Any],
     scale_name: str,
 ) -> None:
-    """Debounce API updates shortly after expected reset while keeping resets API-led.
+    """Prevent API reset lag from carrying the previous period into the new one.
 
-    Reset/rollover timing is API-led: minute integration runs on top of the last
-    API-provided total. During the reset debounce window, stale higher API totals
-    from the prior period should not overwrite lower integrated values.
+    Every rollover stays pending until an API value is recognisably from the new
+    period (see ``rollover.resolve_api_usage``). Until then, API values may lower
+    totals but not raise them above the minute-integrated value tracked in memory.
+    Without a pending rollover (for example right after a restart), the same bound
+    applies during a short debounce window after the reset.
     """
     if not updated_data or not existing_data:
         return
@@ -890,6 +970,49 @@ def apply_api_update_debounce(
             or reset_datetime is None
             or timestamp is None
         ):
+            continue
+
+        existing_reset = existing.get("reset")
+        if existing_reset is not None and existing_reset < reset_datetime:
+            # The tracked value still belongs to the previous period: this API refresh
+            # is the first update since the reset, before any minute integration has
+            # rolled it over. Bound against zero so lagging API data can't carry the
+            # previous period's total into the new one.
+            start_rollover(
+                PENDING_ROLLOVERS, identifier, reset_datetime, existing_usage
+            )
+            existing_usage = 0.0
+
+        resolved_usage, outcome = resolve_api_usage(
+            PENDING_ROLLOVERS,
+            identifier,
+            api_usage=updated_usage,
+            tracked_usage=existing_usage,
+            api_reset=reset_datetime,
+            timestamp=timestamp,
+        )
+        if outcome is RolloverOutcome.HELD:
+            _LOGGER.info(
+                "Holding %s total for %s until the API confirms the reset: "
+                "keeping %.6f instead of %.6f",
+                scale_name,
+                identifier,
+                resolved_usage,
+                updated_usage,
+            )
+            updated["usage"] = resolved_usage
+            continue
+        if outcome is RolloverOutcome.CONFIRMED:
+            _LOGGER.info("API confirmed the %s reset for %s", scale_name, identifier)
+            continue
+        if outcome is RolloverOutcome.TIMED_OUT:
+            _LOGGER.warning(
+                "API did not confirm the %s reset for %s in time; accepting %.6f. "
+                "The local reset time may not match Emporia's",
+                scale_name,
+                identifier,
+                updated_usage,
+            )
             continue
 
         if is_in_reset_debounce_window(
