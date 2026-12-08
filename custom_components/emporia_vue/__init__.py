@@ -54,6 +54,12 @@ from .const import (
 )
 from .helpers import merged_channel_is_bidirectional
 from .resilience import TolerantUpdateMethod, is_newer_sample
+from .rollover import (
+    PendingRollover,
+    RolloverOutcome,
+    resolve_api_usage,
+    start_rollover,
+)
 
 apply_cognito_compat()
 
@@ -82,6 +88,7 @@ LAST_DAY_INTEGRATED_MINUTE: dict[str, datetime] = {}
 LAST_MONTH_DATA: dict[str, Any] = {}
 LAST_MONTH_UPDATE: datetime | None = None
 LAST_MONTH_INTEGRATED_MINUTE: dict[str, datetime] = {}
+PENDING_ROLLOVERS: dict[str, PendingRollover] = {}
 INVERT_SOLAR: bool = True
 
 TOLERATED_UPDATE_FAILURES = 2
@@ -158,6 +165,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     DEVICE_INFORMATION = {}
     LAST_DAY_INTEGRATED_MINUTE.clear()
     LAST_MONTH_INTEGRATED_MINUTE.clear()
+    PENDING_ROLLOVERS.clear()
 
     entry_data = entry.data
     _LOGGER.debug(
@@ -835,6 +843,12 @@ async def check_for_midnight(timestamp: datetime, device_gid: int, day_id: str):
                 local_midnight,
                 last_reset,
             )
+            start_rollover(
+                PENDING_ROLLOVERS,
+                day_id,
+                local_midnight,
+                LAST_DAY_DATA[day_id]["usage"],
+            )
             LAST_DAY_DATA[day_id]["usage"] = 0
             LAST_DAY_DATA[day_id]["reset"] = local_midnight
 
@@ -861,6 +875,12 @@ async def check_for_new_month(timestamp: datetime, device_gid: int, month_id: st
                 local_time,
                 current_reset,
                 last_reset,
+            )
+            start_rollover(
+                PENDING_ROLLOVERS,
+                month_id,
+                current_reset,
+                LAST_MONTH_DATA[month_id]["usage"],
             )
             LAST_MONTH_DATA[month_id]["usage"] = 0
             LAST_MONTH_DATA[month_id]["reset"] = current_reset
@@ -920,11 +940,13 @@ def apply_api_update_debounce(
     existing_data: dict[str, Any],
     scale_name: str,
 ) -> None:
-    """Prevent API reset lag from inflating totals shortly after local reset time.
+    """Prevent API reset lag from carrying the previous period into the new one.
 
-    During the debounce window after reset, API values may lag and still include prior
-    period usage. In that case, allow API values to lower totals but not raise them
-    above the minute-integrated value already tracked in memory.
+    Every rollover stays pending until an API value is recognisably from the new
+    period (see ``rollover.resolve_api_usage``). Until then, API values may lower
+    totals but not raise them above the minute-integrated value tracked in memory.
+    Without a pending rollover (for example right after a restart), the same bound
+    applies during a short debounce window after the reset.
     """
     if not updated_data or not existing_data:
         return
@@ -956,7 +978,42 @@ def apply_api_update_debounce(
             # is the first update since the reset, before any minute integration has
             # rolled it over. Bound against zero so lagging API data can't carry the
             # previous period's total into the new one.
+            start_rollover(
+                PENDING_ROLLOVERS, identifier, reset_datetime, existing_usage
+            )
             existing_usage = 0.0
+
+        resolved_usage, outcome = resolve_api_usage(
+            PENDING_ROLLOVERS,
+            identifier,
+            api_usage=updated_usage,
+            tracked_usage=existing_usage,
+            api_reset=reset_datetime,
+            timestamp=timestamp,
+        )
+        if outcome is RolloverOutcome.HELD:
+            _LOGGER.info(
+                "Holding %s total for %s until the API confirms the reset: "
+                "keeping %.6f instead of %.6f",
+                scale_name,
+                identifier,
+                resolved_usage,
+                updated_usage,
+            )
+            updated["usage"] = resolved_usage
+            continue
+        if outcome is RolloverOutcome.CONFIRMED:
+            _LOGGER.info("API confirmed the %s reset for %s", scale_name, identifier)
+            continue
+        if outcome is RolloverOutcome.TIMED_OUT:
+            _LOGGER.warning(
+                "API did not confirm the %s reset for %s in time; accepting %.6f. "
+                "The local reset time may not match Emporia's",
+                scale_name,
+                identifier,
+                updated_usage,
+            )
+            continue
 
         if is_in_reset_debounce_window(
             timestamp,
